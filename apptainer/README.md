@@ -34,3 +34,6 @@ Batch template: `apptainer/smoke.sbatch`.
 ## Code changes vs upstream (for newer PyTorch)
 - `F.grid_sample` / `F.affine_grid`: `align_corners=True` (PyTorch 1.2 behaviour, matches pretrained models).
 - `utils/optimization.py`: `inspect.getargspec` → `getfullargspec`.
+
+## Ghost-decay experiments
+Branch `ghost-decay`: how to run every configuration (original, lambda decay, log-odds, oracle, collision and rotation fixes, final) on many episodes: see `docs/GHOST_DECAY_EXPERIMENTS.md`. Scripts: `apptainer/ghost_decay.sh`, `apptainer/ghost_decay_all.sh`.

@@ -140,3 +140,10 @@ logs/
 /tmp/
 # Slurm job scripts (cluster-specific; already-tracked ones stay tracked)
 *.sbatch
+/runs/
+/tmp_runs/
+# ghost-decay: Slurm logs and summaries written to the repo root
+ghost-*.out
+/results_ghost/
+# ghost-decay local reports, plots and results (not shared)
+/docs/ghost_decay/

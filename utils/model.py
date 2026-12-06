@@ -3,6 +3,18 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+# Compatibility with torch < 1.3 (local Docker image ans-env, torch 1.2):
+# `align_corners` did not exist yet and the old behaviour equals
+# align_corners=True, so drop the argument there. No effect on newer torch.
+if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (1, 3):
+    def _drop_align_corners(fn):
+        def wrapped(*args, **kwargs):
+            kwargs.pop("align_corners", None)
+            return fn(*args, **kwargs)
+        return wrapped
+    F.grid_sample = _drop_align_corners(F.grid_sample)
+    F.affine_grid = _drop_align_corners(F.affine_grid)
+
 
 def get_grid(pose, grid_size, device):
     """

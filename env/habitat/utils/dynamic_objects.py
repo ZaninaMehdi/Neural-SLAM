@@ -34,7 +34,7 @@ import zlib
 import numpy as np
 import habitat_sim
 
-import env.habitat.utils.pose as pu
+from . import pose as pu
 
 _libc = ctypes.CDLL(None)
 

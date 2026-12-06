@@ -71,6 +71,11 @@ class Neural_SLAM_Module(nn.Module):
         self.map_size_cm = args.map_size_cm // args.global_downscaling
         self.n_channels = 3
         self.vision_range = args.vision_range
+        self.map_decay = getattr(args, "map_decay", 1.0)
+        self.map_update = getattr(args, "map_update", "max")
+        self.lo_clamp = getattr(args, "lo_clamp", 4.0)
+        self.lo_eps = getattr(args, "lo_eps", 0.05)
+        self.lo_free_w = getattr(args, "lo_free_w", 1.0)
         self.dropout = 0.5
         self.use_pe = args.use_pose_estimation
 
@@ -291,12 +296,22 @@ class Neural_SLAM_Module(nn.Module):
                 rotated = F.grid_sample(agent_view, rot_mat, align_corners=True)
                 translated = F.grid_sample(rotated, trans_mat, align_corners=True)
 
-                maps2 = torch.cat((maps.unsqueeze(1),
+                # Ghost decay: old obstacle evidence fades by map_decay per
+                # step unless the current frame sees it again. Explored
+                # area is not decayed (once seen, stays explored).
+                old_map = maps if self.map_decay >= 1.0 \
+                    else maps * self.map_decay
+                maps2 = torch.cat((old_map.unsqueeze(1),
                                    translated[:, :1, :, :]), 1)
                 explored2 = torch.cat((explored.unsqueeze(1),
                                        translated[:, 1:, :, :]), 1)
 
-                map_pred = self.pool(maps2).squeeze(1)
+                if self.map_update == "logodds":
+                    map_pred = self.logodds_update(maps, explored,
+                                                   translated[:, 0],
+                                                   translated[:, 1])
+                else:
+                    map_pred = self.pool(maps2).squeeze(1)
                 exp_pred = self.pool(explored2).squeeze(1)
 
         else:
@@ -306,6 +321,42 @@ class Neural_SLAM_Module(nn.Module):
 
         return proj_pred, fp_exp_pred, map_pred, exp_pred,\
                pose_pred, current_poses
+
+    def logodds_update(self, maps, explored, z, z_exp):
+        """Bayesian occupancy update in log-odds (--map_update logodds).
+
+        The map itself stores p = sigmoid(l), so no extra state is needed:
+        l_prev is recovered as logit(p) (stays correct when main.py moves
+        the local window, since it only copies map values).
+
+        maps, explored: previous obstacle / explored maps (B, H, W) in [0,1]
+        z, z_exp: current frame's obstacle / explored prediction, already
+                  placed in the global frame (B, H, W)
+
+        l_t = clamp(l_prev + logit(z), -L, L)   for cells observed now
+        l_t = l_prev                            for cells not in view
+        Never-seen cells have prior l = 0 (p = 0.5) and are output as 0,
+        like the original map, so planner and global policy see the same
+        convention (0 = unknown or free).
+        """
+        L, eps = self.lo_clamp, self.lo_eps
+        p_lo, p_hi = torch.sigmoid(torch.tensor(-L)).item(), \
+            torch.sigmoid(torch.tensor(L)).item()
+        prev_known = (explored > 0.5) | (maps > 0)
+        p_prev = maps.clamp(p_lo, p_hi)
+        l_prev = torch.where(prev_known, torch.log(p_prev / (1 - p_prev)),
+                             torch.zeros_like(maps))
+        # Observed now: in the current view (explored) or predicted obstacle
+        # (obstacle cells may not be marked explored).
+        observed = (z_exp > 0.5) | (z > 0.5)
+        zc = z.clamp(eps, 1 - eps)
+        evidence = torch.log(zc / (1 - zc))
+        # Asymmetric evidence: "free" readings count w times as much.
+        evidence = torch.where(evidence < 0, evidence * self.lo_free_w,
+                               evidence)
+        l = torch.where(observed, l_prev + evidence, l_prev).clamp(-L, L)
+        known = prev_known | observed
+        return torch.where(known, torch.sigmoid(l), torch.zeros_like(l))
 
 
 # Local Policy model code

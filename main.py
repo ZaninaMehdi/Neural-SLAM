@@ -109,6 +109,8 @@ def main():
     # phantom disks in the global policy input only with -matrixManipulation
     use_dyn_matrix = use_dyn and args.matrixManipulation
     dyn_ep = np.zeros((num_scenes, 4))
+    cur_run = [None] * num_scenes
+    contact_runs = []
     dyn_episode_totals = deque(maxlen=1000)
     if args.eval and use_dyn:
         dyn_log = np.zeros((num_scenes, num_episodes, 4))
@@ -460,6 +462,19 @@ def main():
                     s = infos[e]['dyn_step']
                     dyn_ep[e] += [s['event'], s['contact'], s['blocked'],
                                   s['yields']]
+                    # Contact runs: [process, episode, start step, length,
+                    # box visible in depth at the start]
+                    if s['contact']:
+                        if cur_run[e] is None:
+                            fp = infos[e].get('dyn_obj_fp')
+                            cur_run[e] = [e, ep_num, step, 0,
+                                          int(fp is not None and fp.any())]
+                        cur_run[e][3] += 1
+                    if cur_run[e] is not None and (
+                            not s['contact'] or
+                            step == args.max_episode_length - 1):
+                        contact_runs.append(cur_run[e])
+                        cur_run[e] = None
                 if step == args.max_episode_length - 1:
                     if args.eval:
                         dyn_log[:, ep_num] = dyn_ep
@@ -900,6 +915,11 @@ def main():
                     for i in range(num_episodes):
                         f.write("{} {} {:d} {:d} {:d} {:d}\n".format(
                             e, i, *dyn_log[e, i].astype(int)))
+            with open("{}/dyn_contact_runs.txt".format(dump_dir), "w+") as f:
+                f.write("# process episode start_step length "
+                        "box_visible_at_start\n")
+                for r in contact_runs:
+                    f.write("{} {} {} {} {}\n".format(*r))
             flat = dyn_log.reshape(-1, 4)
             log += "\nDyn objects ({}, n={}, block={}, fov_only={}):".format(
                 args.dyn_mode, args.num_dyn_obj, args.dyn_block,

@@ -215,6 +215,39 @@ def get_args():
                         help="height (m) of rendered boxes (-withRendering); "
                              "width and depth are 2 * dyn_radius")
 
+    # Ghost decay (no retraining): obstacle map update becomes
+    # map = max(map_decay * old_map, new_frame). 1.0 = original code.
+    parser.add_argument('--map_decay', type=float, default=1.0,
+                        help="lambda in (0, 1]: decay of the old obstacle "
+                             "map at each step; the explored map is not "
+                             "decayed. 1.0 = original max update")
+    # Log-odds occupancy update (Step 4): each observed cell accumulates
+    # evidence l += logit(z), clamped to [-lo_clamp, lo_clamp]; cells out of
+    # view keep their value. 'max' = original code.
+    parser.add_argument('--map_update', type=str, default='max',
+                        choices=['max', 'logodds'],
+                        help="obstacle map update rule")
+    parser.add_argument('--lo_clamp', type=float, default=4.0,
+                        help="log-odds limit L (p in [sigmoid(-L), "
+                             "sigmoid(L)]); smaller = changes its mind faster")
+    parser.add_argument('--lo_eps', type=float, default=0.05,
+                        help="clip frame predictions to [eps, 1-eps] before "
+                             "logit; max evidence per frame = logit(1-eps)")
+    parser.add_argument('--dyn_block_rot', type=int, default=0,
+                        help="1: a box contact undoes only the translation "
+                             "of the move, the agent keeps its new heading "
+                             "(0 = original: the whole move is undone)")
+    parser.add_argument('--dyn_debug', type=int, default=0,
+                        help="1: write a per-step log of actions, contacts "
+                             "and the box offset to dump/<exp>/dyn_debug/")
+    parser.add_argument('--dyn_col_ttl', type=int, default=0,
+                        help="steps a box-blocked collision keeps its cells "
+                             "blocked in the planner, even on visited cells "
+                             "(0 = original behaviour)")
+    parser.add_argument('--lo_free_w', type=float, default=1.0,
+                        help="weight on 'free' (negative) evidence; <1 keeps "
+                             "walls longer, ghosts still clear over frames")
+
     # parse arguments
     args = parser.parse_args()
 

@@ -27,8 +27,8 @@ from env.utils.map_builder import MapBuilder
 from env.utils.fmm_planner import FMMPlanner
 
 from env.habitat.utils.noisy_actions import CustomActionSpaceConfiguration
-import env.habitat.utils.pose as pu
-import env.habitat.utils.visualizations as vu
+from .utils import pose as pu
+from .utils import visualizations as vu
 from env.habitat.utils.supervision import HabitatMaps
 from env.habitat.utils.dynamic_objects import DynamicObjects, rasterize
 from env.habitat.utils import dyn_render
@@ -276,6 +276,8 @@ class Exploration_Env(habitat.RLEnv):
         self.visited_vis = np.zeros(self.map.shape)
         self.visited_gt = np.zeros(self.map.shape)
         self.collison_map = np.zeros(self.map.shape)
+        # Timestep at which a box-blocked move marked each cell (-inf = never)
+        self.dyn_col_map = np.full(self.map.shape, -np.inf)
         self.col_width = 1
 
         self.dyn_rel = self.dyn.relative_positions(self.last_sim_location)
@@ -336,7 +338,8 @@ class Exploration_Env(habitat.RLEnv):
 
         # Agent-caused contact with a dynamic object
         if self.dyn.enabled:
-            post_pos = self._env.sim.get_agent_state().position
+            post_state = self._env.sim.get_agent_state()
+            post_pos = post_state.position
             contact = self.dyn.in_contact(post_pos)
             dyn_stats['contact'] = int(contact)
             dyn_stats['event'] = int(contact and not self.dyn.prev_contact)
@@ -344,8 +347,13 @@ class Exploration_Env(habitat.RLEnv):
             if contact and args.dyn_block:
                 # Undo the move like a wall would: put the agent back and
                 # re-render from there, before odometry / mapping below
+                # --dyn_block_rot 1: the box blocks translation only, the
+                # agent keeps its new heading (otherwise a noisy turn next to
+                # a waiting box is undone forever, see STEP10)
+                rot = post_state.rotation if args.dyn_block_rot \
+                    else pre_state.rotation
                 back_obs = self._env.sim.get_observations_at(
-                    pre_state.position, pre_state.rotation,
+                    pre_state.position, rot,
                     keep_agent_at_new_pose=True)
                 if back_obs is not None:
                     obs = back_obs
@@ -423,6 +431,37 @@ class Exploration_Env(habitat.RLEnv):
                         [r, c] = pu.threshold_poses([r, c],
                                     self.collison_map.shape)
                         self.collison_map[r,c] = 1
+                        if dyn_stats['blocked']:
+                            self.dyn_col_map[r, c] = self.timestep
+
+        # Per-step debug log (--dyn_debug 1): action (1 fwd, 2 left, 3 right),
+        # contact, blocked, distance moved, pose, box offset from the agent
+        # (forward, left, in m), planner short-term goal (angle deg: >0 means
+        # turn right, distance m), recent box-collision cells
+        if getattr(args, 'dyn_debug', 0) and self.dyn.enabled:
+            if not hasattr(self, 'dbg_file'):
+                d = "{}/dump/{}/dyn_debug".format(args.dump_location,
+                                                  args.exp_name)
+                os.makedirs(d, exist_ok=True)
+                self.dbg_file = open("{}/proc{}.txt".format(d, self.rank), "w")
+                self.dbg_file.write("ep t action contact blocked moved_m x y o "
+                                    "box_fwd box_left stg_angle stg_dist "
+                                    "recent_col_cells\n")
+            rel = self.dyn.relative_positions(self.last_sim_location,
+                                              fov_only=False)
+            bf, bl = (rel[0][0], rel[0][1]) if rel else (np.nan, np.nan)
+            sa, sd = getattr(self, 'dbg_stg', (np.nan, np.nan))
+            moved = pu.get_l2_distance(self.last_loc[0], self.curr_loc[0],
+                                       self.last_loc[1], self.curr_loc[1])
+            n_recent = int(((self.timestep - self.dyn_col_map) <
+                            max(args.dyn_col_ttl, 1)).sum())
+            self.dbg_file.write(
+                "%d %d %d %d %d %.3f %.2f %.2f %.0f %.2f %.2f %.0f %.2f %d\n"
+                % (self.episode_no, self.timestep, action,
+                   dyn_stats['contact'], dyn_stats['blocked'], moved,
+                   self.curr_loc[0], self.curr_loc[1], self.curr_loc[2],
+                   bf, bl, sa, sd, n_recent))
+            self.dbg_file.flush()
 
         # Set info
         self.info['time'] = self.timestep
@@ -691,6 +730,7 @@ class Exploration_Env(habitat.RLEnv):
         output[2] = gt_action
 
         self.relative_angle = relative_angle
+        self.dbg_stg = (relative_angle, relative_dist)
 
         if args.visualize or args.print_images:
             dump_dir = "{}/dump/{}/".format(args.dump_location,
@@ -867,6 +907,13 @@ class Exploration_Env(habitat.RLEnv):
         if dyn is not None:
             traversible[skimage.morphology.binary_dilation(
                             dyn[x1:x2, y1:y2], self.selem)] = 0
+
+        # Recent box-blocked collisions also block visited cells, for
+        # --dyn_col_ttl steps (the box moves on, so they must expire)
+        if self.args.dyn_col_ttl > 0:
+            recent = (self.timestep - self.dyn_col_map[gx1:gx2, gy1:gy2]
+                      [x1:x2, y1:y2]) < self.args.dyn_col_ttl
+            traversible[recent] = 0
 
         traversible[int(start[0]-x1)-1:int(start[0]-x1)+2,
                     int(start[1]-y1)-1:int(start[1]-y1)+2] = 1
