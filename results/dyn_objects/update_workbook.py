@@ -28,6 +28,23 @@ JOBS = {  # exp name -> Slurm job id (logs/full_runs_2026-11-26.txt)
     "dyn_both_known_n1": 28810056, "dyn_both_known_n3": 28814348,
     "dyn_both_random_n1": 28810060, "dyn_both_random_n3": 28814349,
 }
+# Ghost-decay branch runs (logs/ghost_decay_full_2026-12-06.txt): rendered,
+# known routes, --dyn_block 1, one fix each; Slurm log in the repo root.
+GHOST_JOBS = {
+    ("lam099", 1): 29641567, ("lam099", 3): 29641569,
+    ("lo_L2_w03", 1): 29641571, ("lo_L2_w03", 3): 29641572,
+    ("colttl30", 1): 29641573, ("colttl30", 3): 29641574,
+    ("final", 1): 29641575, ("final", 3): 29641576,
+}
+GHOST_FIX = [("lam099", "λ decay 0.99"), ("lo_L2_w03", "log-odds"),
+             ("colttl30", "collision TTL 30"), ("final", "final (A+B+C)")]
+REPO = os.path.dirname(os.path.dirname(HERE))
+
+
+def ghost_exp(cfg, n):
+    return "{}_ep71".format(cfg) if n == 1 else "{}_n3_ep71".format(cfg)
+
+
 ORDER = [("known", 1), ("random", 1), ("known", 3), ("random", 3)]
 CONDS = [("phantom", "-matrixManipulation"), ("render", "-withRendering"),
          ("both", "-matrixManipulation -withRendering")]
@@ -72,10 +89,25 @@ def parse_log(path):
     }
 
 
+def contact_runs(path, episodes):
+    """Contacts longer than 20 steps per episode and the longest contact,
+    from dyn_contact_runs.txt (ghost-decay branch only)."""
+    if not os.path.exists(path):
+        return None, None
+    L = [int(l.split()[3]) for l in open(path)
+         if l.strip() and not l.startswith("#")]
+    return sum(x > 20 for x in L) / float(episodes), max(L) if L else 0
+
+
 def collect():
     """Copy each finished run's files here and parse its summary."""
     res = {}
-    for exp, job in JOBS.items():
+    runs = [(exp, os.path.join(RUNS, "logs", "{}-{}.out".format(exp, job)))
+            for exp, job in JOBS.items()]
+    runs += [(ghost_exp(c, n), os.path.join(
+        REPO, "ghost-{}-n{}-{}.out".format(c, n, job)))
+        for (c, n), job in GHOST_JOBS.items()]
+    for exp, slurm in runs:
         log = os.path.join(RUNS, "models", exp, "train.log")
         if not os.path.exists(log) or "Dyn perception" not in open(log).read():
             print("skip (not finished):", exp)
@@ -84,11 +116,16 @@ def collect():
         os.makedirs(out, exist_ok=True)
         shutil.copy(log, out)
         for f in ["dyn_collisions.txt", "dyn_perception.txt",
-                  "explored_area.txt", "explored_ratio.txt"]:
-            shutil.copy(os.path.join(RUNS, "dump", exp, f), out)
-        shutil.copy(os.path.join(RUNS, "logs", "{}-{}.out".format(exp, job)),
-                    os.path.join(out, "slurm.out"))
+                  "explored_area.txt", "explored_ratio.txt",
+                  "dyn_contact_runs.txt"]:
+            src = os.path.join(RUNS, "dump", exp, f)
+            if os.path.exists(src):
+                shutil.copy(src, out)
+        if os.path.exists(slurm):
+            shutil.copy(slurm, os.path.join(out, "slurm.out"))
         res[exp] = parse_log(log)
+        res[exp]["long"], res[exp]["longest"] = contact_runs(
+            os.path.join(out, "dyn_contact_runs.txt"), 994)
     return res
 
 
@@ -120,7 +157,7 @@ def phantom_from_workbook(wb):
                          ("yields", 7), ("free", 8)]}
         ex = wb["Exploration"]
         for r in range(7, 19):
-            if ex.cell(r, 1).value.startswith("phantom"):
+            if (ex.cell(r, 1).value or "").startswith("phantom"):
                 m, n = ex.cell(r, 1).value.split(", ")[1:3]
                 key = (m, int(n.split()[0]))
                 out[key]["area"] = ex.cell(r, 2).value
@@ -175,6 +212,16 @@ def rows_by_condition(phantom, new):
                 exp = "dyn_{}_{}_n{}".format(cond, mode, n)
                 if exp in new:
                     yield cond, flags, mode, n, new[exp]
+    for n in (1, 3):  # ghost-decay fixes (rendered, known routes)
+        for cfg, fix in GHOST_FIX:
+            if ghost_exp(cfg, n) in new:
+                yield "render+" + fix, cfg, "known", n, new[ghost_exp(cfg, n)]
+
+
+def label(cond):
+    if cond.startswith("render+"):
+        return "rendered + " + cond[len("render+"):]
+    return LABEL[cond]
 
 
 def build(phantom, paper, repro, new):
@@ -189,14 +236,14 @@ def build(phantom, paper, repro, new):
     header(ws, 4, ["Condition", "Mode", "Objects", "Contact events",
                    "Contact steps", "Blocked steps", "Object yields",
                    "Collision-free eps", "Steps stuck per collision",
-                   "Share of episode blocked"],
-           [12, 9, 9, 14, 14, 14, 14, 16, 18, 18])
+                   "Share of episode blocked", "Contacts > 20 steps"],
+           [30, 9, 9, 14, 14, 14, 14, 16, 18, 18, 14])
     ws["L4"], ws["M4"] = "Episode length (steps)", 1000
     ws["M4"].font = BLUE
     ws.column_dimensions["L"].width = 22
     r = 5
     for cond, _, mode, n, v in rows_by_condition(phantom, new):
-        put(ws, r, 1, LABEL[cond])
+        put(ws, r, 1, label(cond))
         put(ws, r, 2, mode)
         put(ws, r, 3, n)
         for c, k in zip(range(4, 8), ["events", "contact", "blocked",
@@ -205,6 +252,7 @@ def build(phantom, paper, repro, new):
         put(ws, r, 8, v["free"], "0.0%", blue=True)
         put(ws, r, 9, "=IFERROR(E{0}/D{0},0)".format(r), "0.00")
         put(ws, r, 10, "=F{}/$M$4".format(r), "0.0%")
+        put(ws, r, 11, v.get("long"), "0.00", blue=True)
         r += 1
     ws.freeze_panes = "A5"
     notes(ws, r + 2, [
@@ -218,6 +266,12 @@ def build(phantom, paper, repro, new):
         "Object yields: steps an object waited so it would not walk into the "
         "agent",
         "Collision-free eps: share of episodes with zero collisions",
+        "Contacts > 20 steps: per episode, from dyn_contact_runs.txt "
+        "(ghost-decay runs only; blank = not logged)",
+        "rendered + <fix>: ghost-decay branch, known routes; fixes: λ decay "
+        "(--map_decay 0.99), log-odds (--map_update logodds --lo_clamp 2 "
+        "--lo_free_w 0.3), collision TTL 30 (--dyn_col_ttl 30), final = "
+        "log-odds + TTL 30 + --dyn_block_rot 1 (jobs 29641567-29641576)",
         "Steps stuck per collision = Contact steps / Contact events; Share "
         "blocked = Blocked steps / episode length",
         "Blue = values from train.log (results/dyn_objects/*/train.log); "
@@ -256,7 +310,7 @@ def build(phantom, paper, repro, new):
         else:
             rr = r
             put(ex, rr, 1, "{}, {}, {} object{}".format(
-                LABEL[cond], mode, n, "s" if n > 1 else ""), center=False)
+                label(cond), mode, n, "s" if n > 1 else ""), center=False)
             put(ex, rr, 2, v["area"], A, blue=True)
             put(ex, rr, 7, v["ratio"], R, blue=True)
             if cond == "phantom":
@@ -287,12 +341,12 @@ def build(phantom, paper, repro, new):
                    "Frame detection rate", "Steps with object in view",
                    "Ghost area, mean over steps (m²)",
                    "Ghost area, last step (m²)", "Closest approach (m)"],
-           [12, 9, 9, 15, 15, 16, 18, 16, 16])
+           [30, 9, 9, 15, 15, 16, 18, 16, 16])
     r = 5
     for cond, _, mode, n, v in rows_by_condition(phantom, new):
         if cond == "phantom":
             continue
-        put(pe, r, 1, LABEL[cond])
+        put(pe, r, 1, label(cond))
         put(pe, r, 2, mode)
         put(pe, r, 3, n)
         put(pe, r, 4, v["recall"], "0.000", blue=True)
@@ -318,7 +372,73 @@ def build(phantom, paper, repro, new):
         "Phantom-only runs predate these metrics (not measured).",
         "Blue = values from train.log (results/dyn_objects/*/train.log).",
     ])
+    ghost_sheet(wb, phantom, new)
     return wb
+
+
+GHOST_METRICS = [  # (row label, key, number format)
+    ("Explored area (m²)", "area", "0.00"),
+    ("Explored ratio", "ratio", "0.000"),
+    ("Ghost area, last step (m²)", "ghost_last", "0.000"),
+    ("Ghost area, mean over steps (m²)", "ghost_mean", "0.000"),
+    ("Contact events / ep", "events", "0.00"),
+    ("Contact steps / ep", "contact", "0.0"),
+    ("Contacts > 20 steps / ep", "long", "0.00"),
+    ("Longest contact (steps)", "longest", "0"),
+    ("Collision-free eps", "free", "0.0%"),
+    ("Object cell recall", "recall", "0.000"),
+    ("Closest approach (m)", "closest", "0.000"),
+]
+
+
+def ghost_sheet(wb, phantom, new):
+    gs = wb.create_sheet("Ghost decay")
+    title(gs, "Ghost-decay fixes vs the rendered baseline (mean per episode)",
+          "Gibson val, 994 episodes x 1000 steps, rendered boxes, known "
+          "routes, --dyn_block 1, pretrained models (no retraining)")
+    cols = []
+    for n in (1, 3):
+        cols.append((n, "baseline", new.get("dyn_render_known_n{}".format(n))))
+        for cfg, fix in GHOST_FIX:
+            cols.append((n, fix, new.get(ghost_exp(cfg, n))))
+    header(gs, 4, ["Metric"] + ["{} box{}: {}".format(n, "es" if n > 1 else
+                                                     "", f)
+                                for n, f, _ in cols],
+           [30] + [14] * len(cols))
+    r0 = 5
+    for i, (name, key, fmt) in enumerate(GHOST_METRICS):
+        put(gs, r0 + i, 1, name, center=False, bold=True)
+        for j, (n, f, v) in enumerate(cols):
+            put(gs, r0 + i, 2 + j, None if v is None else v.get(key), fmt,
+                blue=True)
+    rp = r0 + len(GHOST_METRICS)
+    put(gs, rp, 1, "Phantom reference: area (m²)", center=False, bold=True)
+    for j, (n, f, v) in enumerate(cols):
+        put(gs, rp, 2 + j, phantom[("known", n)]["area"], "0.00", blue=True)
+
+    # % change vs the baseline column of the same box count
+    r1 = rp + 3
+    gs.cell(r1 - 1, 1, "Change vs rendered baseline (same box count)").font \
+        = Font(bold=True)
+    for i, (name, key, fmt) in enumerate(GHOST_METRICS):
+        put(gs, r1 + i, 1, name, center=False)
+        for j, (n, f, v) in enumerate(cols):
+            if f == "baseline":
+                put(gs, r1 + i, 2 + j, "—")
+                continue
+            c = openpyxl.utils.get_column_letter(2 + j)
+            b = openpyxl.utils.get_column_letter(2 + (0 if n == 1 else 5))
+            put(gs, r1 + i, 2 + j, '=IFERROR({c}{r}/{b}{r}-1,"")'.format(
+                c=c, b=b, r=r0 + i), "+0.0%;-0.0%;0.0%")
+    gs.freeze_panes = "B5"
+    notes(gs, r1 + len(GHOST_METRICS) + 1, [
+        "Baseline = dyn_render_known_n1 / n3 (2026-11-26, main branch "
+        "behaviour). Blank = metric not logged for that run.",
+        "λ decay also clears real walls: a low ghost area there does not mean "
+        "a better map; check collisions and coverage.",
+        "Blue = values from train.log / dyn_contact_runs.txt; black = "
+        "formulas.",
+    ])
 
 
 if __name__ == "__main__":
