@@ -32,7 +32,16 @@ COLOR = (1.0, 0.0, 0.0)  # red
 
 
 def _write_atomic(path, text):
-    # Several env processes start at once and write identical content
+    # Several env processes (and several jobs sharing this repo) start at
+    # once and write identical content. Skip the write when the file is
+    # already right: rewriting it while other jobs read it gave empty or
+    # missing files on the shared filesystem (jobs 29958090, 29958092).
+    try:
+        with open(path) as f:
+            if f.read() == text:
+                return
+    except OSError:
+        pass
     tmp = "{}.tmp{}".format(path, os.getpid())
     with open(tmp, "w") as f:
         f.write(text)

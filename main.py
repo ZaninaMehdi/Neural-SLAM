@@ -118,12 +118,13 @@ def main():
         # [object cells, detected object cells, steps with an object in view,
         #  steps with >= 50% of its cells detected, ghost cells summed over
         #  steps, ghost cells at the last scored step, number of scored
-        #  steps, closest agent-object distance (m)]
+        #  steps, closest agent-object distance (m), seen-free ghost cells
+        #  summed over steps, seen-free ghost cells at the last scored step]
         P_OBJ, P_DET, P_VIS, P_VIS_DET, P_GHOST_SUM, P_GHOST_LAST, P_STEPS, \
-            P_MIN_DIST = range(8)
-        percep_ep = np.zeros((num_scenes, 8))
+            P_MIN_DIST, P_GHOST2_SUM, P_GHOST2_LAST = range(10)
+        percep_ep = np.zeros((num_scenes, 10))
         percep_ep[:, P_MIN_DIST] = np.inf
-        percep_log = np.zeros((num_scenes, num_episodes, 8))
+        percep_log = np.zeros((num_scenes, num_episodes, 10))
 
     g_episode_rewards = deque(maxlen=1000)
 
@@ -177,6 +178,11 @@ def main():
         # object first covered it (such cells are not counted as ghosts)
         dyn_trail = np.zeros((num_scenes, full_w, full_h), dtype=bool)
         dyn_pre = np.zeros((num_scenes, full_w, full_h), dtype=bool)
+        # Seen-free ghosts (fixed 2026-12-09): whether each trail cell was
+        # explored AND free in the agent's map when an object first covered
+        # it. Unexplored cells are excluded, so real walls discovered after an
+        # object passed are no longer counted as ghosts.
+        dyn_seenfree = np.zeros((num_scenes, full_w, full_h), dtype=bool)
 
     ### Planner pose inputs has 7 dimensions
     ### 1-3 store continuous global agent location
@@ -203,7 +209,7 @@ def main():
             global_input[e, 4] = torch.max(global_input[e, 4],
                                            torch.from_numpy(dyn_f))
 
-    def dyn_step_metrics(infos, proj_pred, prev_obst, obst):
+    def dyn_step_metrics(infos, proj_pred, prev_obst, prev_expl, obst):
         """Per-step evaluation metrics for dynamic objects.
         detection: of the egocentric cells where a rendered object is seen
           in depth (infos 'dyn_obj_fp', -withRendering only), the share the
@@ -238,10 +244,17 @@ def main():
             pre = dyn_pre[e, r0:r1, c0:c1]
             new = core & ~trail
             pre[new] = prev_obst[e][new]
+            seenfree = dyn_seenfree[e, r0:r1, c0:c1]
+            seenfree[new] = prev_expl[e][new] & ~prev_obst[e][new]
             trail |= core
+            # original ghost metric (kept for comparison with earlier runs):
+            # also counts cells that were unexplored when the object passed
             ghost = int((obst[e] & trail & ~now & ~pre).sum())
             percep_ep[e, P_GHOST_SUM] += ghost
             percep_ep[e, P_GHOST_LAST] = ghost
+            ghost2 = int((obst[e] & trail & ~now & seenfree).sum())
+            percep_ep[e, P_GHOST2_SUM] += ghost2
+            percep_ep[e, P_GHOST2_LAST] = ghost2
             percep_ep[e, P_STEPS] += 1
 
     def init_map_and_pose():
@@ -489,6 +502,7 @@ def main():
                         percep_ep[:, P_MIN_DIST] = np.inf
                         dyn_trail.fill(False)
                         dyn_pre.fill(False)
+                        dyn_seenfree.fill(False)
                     for e in range(num_scenes):
                         dyn_episode_totals.append(dyn_ep[e].copy())
                     dyn_ep.fill(0.)
@@ -533,6 +547,7 @@ def main():
                 step != args.max_episode_length - 1
             if score_dyn:
                 prev_obst = (local_map[:, 0] > 0.5).cpu().numpy()
+                prev_expl = (local_map[:, 1] > 0.5).cpu().numpy()
             proj_pred, _, local_map[:, 0, :, :], local_map[:, 1, :, :], _, \
                 local_pose = nslam_module(last_obs, obs, poses,
                                           local_map[:, 0, :, :],
@@ -543,7 +558,7 @@ def main():
             planner_pose_inputs[:, :3] = locs + origins
             if score_dyn:
                 dyn_step_metrics(infos, proj_pred[:, 0].cpu().numpy(),
-                                 prev_obst,
+                                 prev_obst, prev_expl,
                                  (local_map[:, 0] > 0.5).cpu().numpy())
             local_map[:, 2, :, :].fill_(0.)  # Resetting current location channel
             for e in range(num_scenes):
@@ -932,23 +947,27 @@ def main():
                 100. * (flat[:, 0] == 0).mean())
 
             cell_m2 = (args.map_resolution / 100.) ** 2
-            pl = percep_log.reshape(-1, 8)
+            pl = percep_log.reshape(-1, 10)
             steps = np.maximum(pl[:, P_STEPS], 1)
             md = pl[:, P_MIN_DIST]
             with open("{}/dyn_perception.txt".format(dump_dir), "w+") as f:
                 f.write("# process episode object_cells detected_cells "
                         "steps_in_view steps_detected ghost_mean_m2 "
-                        "ghost_last_m2 min_dist_m\n")
+                        "ghost_last_m2 min_dist_m ghost_seenfree_mean_m2 "
+                        "ghost_seenfree_last_m2\n")
                 for e in range(num_scenes):
                     for i in range(num_episodes):
                         r = percep_log[e, i]
                         f.write("{} {} {:d} {:d} {:d} {:d} {:.4f} {:.4f} "
-                                "{:.3f}\n".format(
+                                "{:.3f} {:.4f} {:.4f}\n".format(
                                     e, i, *r[:4].astype(int),
                                     r[P_GHOST_SUM] / max(r[P_STEPS], 1)
                                     * cell_m2,
                                     r[P_GHOST_LAST] * cell_m2,
-                                    r[P_MIN_DIST]))
+                                    r[P_MIN_DIST],
+                                    r[P_GHOST2_SUM] / max(r[P_STEPS], 1)
+                                    * cell_m2,
+                                    r[P_GHOST2_LAST] * cell_m2))
             log += "\nDyn perception (matrix={}, rendering={}):".format(
                 args.matrixManipulation, args.withRendering)
             if pl[:, P_OBJ].sum() > 0:
@@ -964,6 +983,10 @@ def main():
                 (pl[:, P_GHOST_SUM] / steps).mean() * cell_m2)
             log += "\n  ghost area/eps (last step):       {:.3f} m2".format(
                 pl[:, P_GHOST_LAST].mean() * cell_m2)
+            log += "\n  seen-free ghost area/eps (mean over steps): {:.3f} m2"\
+                .format((pl[:, P_GHOST2_SUM] / steps).mean() * cell_m2)
+            log += "\n  seen-free ghost area/eps (last step):       {:.3f} m2"\
+                .format(pl[:, P_GHOST2_LAST].mean() * cell_m2)
             finite = np.isfinite(md)
             if finite.any():
                 log += "\n  closest approach/eps: {:.3f} m".format(

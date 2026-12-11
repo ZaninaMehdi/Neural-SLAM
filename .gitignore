@@ -147,3 +147,9 @@ ghost-*.out
 /results_ghost/
 # ghost-decay local reports, plots and results (not shared)
 /docs/ghost_decay/
+# phantom / fine-tuned evaluation and SLAM fine-tune Slurm logs
+ph-*.out
+ft-*.out
+slam-ft-*.out
+v2-*.out
+phv2-*.out

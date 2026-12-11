@@ -16,7 +16,11 @@ import re
 import shutil
 import sys
 
+import glob
+
+import numpy as np
 import openpyxl
+from openpyxl.chart import Reference, ScatterChart, Series
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -86,6 +90,9 @@ def parse_log(path):
         "ghost_mean": get("ghost area/eps (mean over steps):"),
         "ghost_last": get("ghost area/eps (last step):"),
         "closest": get("closest approach/eps:"),
+        # seen-free ghosts (fixed metric, runs from 2026-12-09 on)
+        "ghost2_mean": get("seen-free ghost area/eps (mean over steps):"),
+        "ghost2_last": get("seen-free ghost area/eps (last step):"),
     }
 
 
@@ -107,6 +114,14 @@ def collect():
     runs += [(ghost_exp(c, n), os.path.join(
         REPO, "ghost-{}-n{}-{}.out".format(c, n, job)))
         for (c, n), job in GHOST_JOBS.items()]
+    for cfg, _ in [("original", "")] + GHOST_FIX[1:]:
+        for n in (1, 3):
+            for pre, tag in [("phantom", "ph"), ("ft", "ft"), ("v2", "v2"),
+                             ("phantom_v2", "phv2"), ("ft2", "ft2")]:
+                exp = "{}_{}_n{}_ep71".format(pre, cfg, n)
+                g = sorted(glob.glob(os.path.join(
+                    REPO, "{}-{}-n{}-*.out".format(tag, cfg, n))))
+                runs.append((exp, g[-1] if g else ""))
     for exp, slurm in runs:
         log = os.path.join(RUNS, "models", exp, "train.log")
         if not os.path.exists(log) or "Dyn perception" not in open(log).read():
@@ -121,7 +136,7 @@ def collect():
             src = os.path.join(RUNS, "dump", exp, f)
             if os.path.exists(src):
                 shutil.copy(src, out)
-        if os.path.exists(slurm):
+        if slurm and os.path.exists(slurm):
             shutil.copy(slurm, os.path.join(out, "slurm.out"))
         res[exp] = parse_log(log)
         res[exp]["long"], res[exp]["longest"] = contact_runs(
@@ -216,11 +231,28 @@ def rows_by_condition(phantom, new):
         for cfg, fix in GHOST_FIX:
             if ghost_exp(cfg, n) in new:
                 yield "render+" + fix, cfg, "known", n, new[ghost_exp(cfg, n)]
+    # Dec 9 reruns: phantom with the new metrics, and fine-tuned SLAM
+    for pre in ("phantom", "ft", "v2", "phantom_v2", "ft2"):
+        for n in (1, 3):
+            for cfg, fix in [("original", "no fix")] + GHOST_FIX[1:]:
+                exp = "{}_{}_n{}_ep71".format(pre, cfg, n)
+                if exp in new:
+                    yield pre + "+" + fix, cfg, "known", n, new[exp]
 
 
 def label(cond):
     if cond.startswith("render+"):
         return "rendered + " + cond[len("render+"):]
+    if cond.startswith("v2+"):
+        return "rendered (Dec 9 rerun) + " + cond[len("v2+"):]
+    if cond.startswith("phantom_v2+"):
+        return "phantom (Dec 9 rerun) + " + cond[len("phantom_v2+"):]
+    if cond.startswith("phantom+"):
+        return "phantom (Dec 9) + " + cond[len("phantom+"):]
+    if cond.startswith("ft2+"):
+        return "fine-tuned SLAM, final ckpt + " + cond[len("ft2+"):]
+    if cond.startswith("ft+"):
+        return "fine-tuned SLAM + " + cond[len("ft+"):]
     return LABEL[cond]
 
 
@@ -339,9 +371,11 @@ def build(phantom, paper, repro, new):
           common + "; evaluation metrics added 2026-11-26")
     header(pe, 4, ["Condition", "Mode", "Objects", "Object cell recall",
                    "Frame detection rate", "Steps with object in view",
-                   "Ghost area, mean over steps (m²)",
-                   "Ghost area, last step (m²)", "Closest approach (m)"],
-           [30, 9, 9, 15, 15, 16, 18, 16, 16])
+                   "Ghost area, mean over steps (m²) (weak, don't use)",
+                   "Ghost area, last step (m²) (weak, don't use)", "Closest approach (m)",
+                   "Seen-free ghost, mean (m²)",
+                   "Seen-free ghost, last step (m²)"],
+           [30, 9, 9, 15, 15, 16, 18, 16, 16, 18, 18])
     r = 5
     for cond, _, mode, n, v in rows_by_condition(phantom, new):
         if cond == "phantom":
@@ -355,6 +389,8 @@ def build(phantom, paper, repro, new):
         put(pe, r, 7, v["ghost_mean"], "0.000", blue=True)
         put(pe, r, 8, v["ghost_last"], "0.000", blue=True)
         put(pe, r, 9, v["closest"], "0.000", blue=True)
+        put(pe, r, 10, v.get("ghost2_mean"), "0.000", blue=True)
+        put(pe, r, 11, v.get("ghost2_last"), "0.000", blue=True)
         r += 1
     pe.freeze_panes = "A5"
     notes(pe, r + 1, [
@@ -369,18 +405,252 @@ def build(phantom, paper, repro, new):
         "Closest approach: smallest agent-object centre distance per episode, "
         "where the agent's move took it (before a block undoes it); contact "
         "is < 0.35 m",
-        "Phantom-only runs predate these metrics (not measured).",
+        "Ghost area (original metric) also counts real walls first seen "
+        "after an object passed (cells unexplored when it passed): phantom "
+        "runs, where no object is ever seen, score almost the same. Use "
+        "the seen-free columns (only cells explored and free before the "
+        "object arrived; runs from 2026-12-09 on).",
         "Blue = values from train.log (results/dyn_objects/*/train.log).",
     ])
     ghost_sheet(wb, phantom, new)
+    size_sheets(wb)
     return wb
+
+
+# ------------------------------------------------- scene size + coverage curves
+# Gibson val_mt: process i ran the i-th scene in alphabetical order
+# (habitat-api sorts the content folder), 71 episodes each, in file order.
+# Size classes by explorable area (explored area / explored ratio), which is
+# fixed per scene: small < 21 m2 (5 scenes), medium 21-50 m2 (5), large
+# > 50 m2 (4). Thresholds sit in the gaps 20.6-22.2 and 34.1-55.1 m2.
+SCENE_CLASS = {
+    "Eudora": "Small", "Edgemere": "Small", "Denmark": "Small",
+    "Elmira": "Small", "Pablo": "Small",
+    "Sisters": "Medium", "Greigsville": "Medium", "Ribera": "Medium",
+    "Swormville": "Medium", "Sands": "Medium",
+    "Cantwell": "Large", "Eastville": "Large", "Scioto": "Large",
+    "Mosquito": "Large",
+}
+SCENES = sorted(SCENE_CLASS)
+CLASSES = ["Small", "Medium", "Large", "Overall"]
+NO_OBJ = os.path.join(HERE, "no_objects_ep71")  # reproduction, no objects
+# Curve groups: (title, [(legend, run folder)]) per box count; runs that are
+# missing are left out.
+CURVE_GROUPS = [
+    ("rendered: map / contact fixes", [
+        ("No objects", "no_objects_ep71"),
+        ("Phantom (Nov 21)", "dyn_known_n{n}"),
+        ("Rendered baseline", "dyn_render_known_n{n}"),
+        ("λ decay 0.99", "lam099_{e}"),
+        ("Log-odds", "lo_L2_w03_{e}"),
+        ("Collision TTL 30", "colttl30_{e}"),
+        ("Final", "final_{e}")]),
+    ("Dec 9 reruns (corrected ghost metric)", [
+        ("Phantom baseline (rerun)", "phantom_v2_original_n{n}_ep71"),
+        ("Rendered baseline (rerun)", "v2_original_n{n}_ep71"),
+        ("Log-odds (rerun)", "v2_lo_L2_w03_n{n}_ep71"),
+        ("Collision TTL 30 (rerun)", "v2_colttl30_n{n}_ep71"),
+        ("Final (rerun)", "v2_final_n{n}_ep71")]),
+    ("fine-tuned SLAM (rendered)", [
+        ("Rendered baseline (pretrained)", "dyn_render_known_n{n}"),
+        ("Final (pretrained)", "final_{e}"),
+        ("FT baseline", "ft_original_n{n}_ep71"),
+        ("FT log-odds", "ft_lo_L2_w03_n{n}_ep71"),
+        ("FT collision", "ft_colttl30_n{n}_ep71"),
+        ("FT final", "ft_final_n{n}_ep71"),
+        ("FT (final ckpt) baseline", "ft2_original_n{n}_ep71"),
+        ("FT (final ckpt) final", "ft2_final_n{n}_ep71")]),
+    ("phantom (-matrixManipulation, not rendered)", [
+        ("Phantom (Nov 21)", "dyn_known_n{n}"),
+        ("Phantom baseline", "phantom_original_n{n}_ep71"),
+        ("Phantom log-odds", "phantom_lo_L2_w03_n{n}_ep71"),
+        ("Phantom collision", "phantom_colttl30_n{n}_ep71"),
+        ("Phantom final", "phantom_final_n{n}_ep71")]),
+]
+
+
+def _curves(path):
+    return np.array([np.array(b.split(), float) for b in
+                     re.findall(r"\[([^\]]*)\]", open(path).read())])
+
+
+def _rows(path, col):
+    if not os.path.exists(path):
+        return None
+    return np.array([float(l.split()[col]) for l in open(path)
+                     if l.strip() and not l.startswith("#")])
+
+
+def per_episode(folder):
+    """Per-episode arrays of one run (994 episodes, scene-major order)."""
+    d = os.path.join(HERE, folder)
+    if not os.path.exists(os.path.join(d, "explored_area.txt")):
+        return None
+    area = _curves(os.path.join(d, "explored_area.txt"))
+    ratio = _curves(os.path.join(d, "explored_ratio.txt"))
+    if len(area) != 994:
+        return None
+    return {"area": area, "ratio": ratio[:, -1],
+            "contact": _rows(os.path.join(d, "dyn_collisions.txt"), 3),
+            "ghost": _rows(os.path.join(d, "dyn_perception.txt"), 7),
+            "ghost2": _rows9(os.path.join(d, "dyn_perception.txt"))}
+
+
+def _rows9(path):
+    """Seen-free ghost at the last step (column 10), if logged."""
+    if not os.path.exists(path):
+        return None
+    rows = [l.split() for l in open(path)
+            if l.strip() and not l.startswith("#")]
+    if not rows or len(rows[0]) < 11:
+        return None
+    return np.array([float(x[10]) for x in rows])
+
+
+def class_mask(cls):
+    per_scene = np.repeat(SCENES, 71)
+    if cls == "Overall":
+        return np.ones(994, bool)
+    return np.array([SCENE_CLASS[s] == cls for s in per_scene])
+
+
+def size_sheets(wb):
+    if not os.path.exists(NO_OBJ):  # keep a copy of the no-object curves
+        os.makedirs(NO_OBJ)
+        for f in ["explored_area.txt", "explored_ratio.txt"]:
+            shutil.copy(os.path.join(RUNS, "dump", "full_val_mt_71ep", f),
+                        NO_OBJ)
+    cache = {}
+
+    def run(folder):
+        if folder not in cache:
+            cache[folder] = per_episode(folder)
+        return cache[folder]
+
+    # Scenes
+    sc = wb.create_sheet("Scenes")
+    title(sc, "Gibson val scenes by size",
+          "Explorable area = explored area / explored ratio (fixed per "
+          "scene), from dyn_render_known_n1; 71 episodes per scene")
+    header(sc, 4, ["Scene", "Explorable area (m²)", "Size class",
+                   "Process (file order)"], [16, 20, 12, 18])
+    ref = run("dyn_render_known_n1")
+    expl = (ref["area"][:, -1] / ref["ratio"]).reshape(14, 71).mean(1)
+    order = sorted(range(14), key=lambda i: expl[i])
+    for r, i in enumerate(order, 5):
+        put(sc, r, 1, SCENES[i], center=False)
+        put(sc, r, 2, round(float(expl[i]), 1), "0.0", blue=True)
+        put(sc, r, 3, SCENE_CLASS[SCENES[i]])
+        put(sc, r, 4, i)
+    notes(sc, 20, ["Small < 21 m², Medium 21-50 m², Large > 50 m² "
+                   "(thresholds in the natural gaps of the explorable "
+                   "areas).",
+                   "The ANS paper splits Gibson val into Small / Large; "
+                   "Medium is added here."])
+
+    # By scene size: final area, ratio, contact steps, ghost per class
+    bs = wb.create_sheet("By scene size")
+    title(bs, "Results by Gibson scene size (mean per episode, step 1000)",
+          "Small 5 scenes / Medium 5 / Large 4 / Overall 14, 71 episodes "
+          "each. Blank = not logged for that run.")
+    metrics = [("Area (m²)", "area", "0.00"), ("Ratio", "ratio", "0.000"),
+               ("Contact steps", "contact", "0.0"),
+               ("Ghost, last (m²) (weak, don't use)", "ghost", "0.000"),
+               ("Seen-free ghost, last (m²)", "ghost2", "0.000")]
+    names = ["Run", "Boxes"]
+    for cls in CLASSES:
+        names += ["{}: {}".format(cls, m[0]) for m in metrics]
+    header(bs, 4, names, [34, 7] + [11] * (len(names) - 2))
+    r = 5
+    for n in (1, 3):
+        e = "ep71" if n == 1 else "n3_ep71"
+        seen = set()
+        for gtitle, series in CURVE_GROUPS:
+            for legend, f in series:
+                folder = f.format(n=n, e=e)
+                v = run(folder)
+                if v is None or folder in seen:
+                    continue
+                seen.add(folder)
+                put(bs, r, 1, legend, center=False)
+                put(bs, r, 2, 0 if folder == "no_objects_ep71" else n)
+                c = 3
+                for cls in CLASSES:
+                    m = class_mask(cls)
+                    for _, key, fmt in metrics:
+                        x = v["area"][:, -1] if key == "area" else v[key]
+                        val = None if x is None else float(x[m].mean())
+                        put(bs, r, c, val, fmt, blue=True)
+                        c += 1
+                r += 1
+        r += 1
+    bs.freeze_panes = "C5"
+
+    # Coverage curves: data block + one chart per size class, per group
+    cv = wb.create_sheet("Coverage curves")
+    title(cv, "Coverage (m²) vs episode step, by scene size",
+          "Like Fig. 10 of the ANS paper; mean over episodes, one point "
+          "every 25 steps. Data tables are to the right of the charts.")
+    steps = np.arange(25, 1001, 25)
+    data_col = 30  # tables start at column AD
+    chart_row = 4
+    for n in (1, 3):
+        e = "ep71" if n == 1 else "n3_ep71"
+        for gtitle, series in CURVE_GROUPS:
+            present = [(lg, f.format(n=n, e=e)) for lg, f in series
+                       if run(f.format(n=n, e=e)) is not None]
+            if len(present) < 2:
+                continue
+            cv.cell(chart_row, 1, "{} box{}: {}".format(
+                n, "es" if n > 1 else "", gtitle)).font = Font(bold=True,
+                                                             size=12)
+            for k, cls in enumerate(CLASSES):
+                m = class_mask(cls)
+                # data table: step | series...
+                top = chart_row
+                c0 = data_col + k * (len(present) + 2)
+                put(cv, top, c0, "{} - step".format(cls))
+                for j, (lg, _) in enumerate(present):
+                    put(cv, top, c0 + 1 + j, lg)
+                for i, st in enumerate(steps):
+                    put(cv, top + 1 + i, c0, int(st))
+                    for j, (_, folder) in enumerate(present):
+                        put(cv, top + 1 + i, c0 + 1 + j,
+                            round(float(run(folder)["area"][m, i].mean()),
+                                  3), "0.00", blue=True)
+                ch = ScatterChart()
+                ch.title = "Gibson Val - {}".format(cls)
+                ch.style = 13
+                ch.x_axis.title = "Episode length"
+                ch.y_axis.title = "Coverage (m²)"
+                ch.x_axis.scaling.min, ch.x_axis.scaling.max = 0, 1000
+                ch.y_axis.scaling.min = 0
+                ch.x_axis.delete = False
+                ch.y_axis.delete = False
+                ch.height, ch.width = 7.5, 11
+                xs = Reference(cv, min_col=c0, min_row=top + 1,
+                               max_row=top + len(steps))
+                for j in range(len(present)):
+                    ys = Reference(cv, min_col=c0 + 1 + j, min_row=top,
+                                   max_row=top + len(steps))
+                    s_ = Series(ys, xs, title_from_data=True)
+                    s_.marker.symbol = "none"
+                    s_.smooth = False
+                    ch.series.append(s_)
+                ch.legend.position = "b"
+                cv.add_chart(ch, "{}{}".format(
+                    openpyxl.utils.get_column_letter(1 + k * 7),
+                    chart_row + 1))
+            chart_row += 44
+    notes(cv, 2, [])
 
 
 GHOST_METRICS = [  # (row label, key, number format)
     ("Explored area (m²)", "area", "0.00"),
     ("Explored ratio", "ratio", "0.000"),
-    ("Ghost area, last step (m²)", "ghost_last", "0.000"),
-    ("Ghost area, mean over steps (m²)", "ghost_mean", "0.000"),
+    ("Ghost area, last step (m²) (weak, don't use)", "ghost_last", "0.000"),
+    ("Ghost area, mean over steps (m²) (weak, don't use)", "ghost_mean", "0.000"),
+    ("Seen-free ghost, last step (m²)", "ghost2_last", "0.000"),
     ("Contact events / ep", "events", "0.00"),
     ("Contact steps / ep", "contact", "0.0"),
     ("Contacts > 20 steps / ep", "long", "0.00"),
@@ -409,9 +679,27 @@ def ghost_sheet(wb, phantom, new):
     for i, (name, key, fmt) in enumerate(GHOST_METRICS):
         put(gs, r0 + i, 1, name, center=False, bold=True)
         for j, (n, f, v) in enumerate(cols):
-            put(gs, r0 + i, 2 + j, None if v is None else v.get(key), fmt,
-                blue=True)
+            val = None if v is None else v.get(key)
+            if val is None and key in ("ghost2_last", "long", "longest"):
+                cfg = "original" if f == "baseline" else \
+                    dict((b, a) for a, b in GHOST_FIX).get(f)
+                rerun = new.get("v2_{}_n{}_ep71".format(cfg, n))
+                val = None if rerun is None else rerun.get(key)
+            put(gs, r0 + i, 2 + j, val, fmt, blue=True)
     rp = r0 + len(GHOST_METRICS)
+    # Box-caused ghost: seen-free ghost minus the phantom (not rendered,
+    # nothing seen) baseline of the same box count = map-noise floor
+    put(gs, rp, 1, "Box-caused ghost = seen-free − phantom (m²)",
+        center=False, bold=True)
+    sf_row = r0 + [k for _, k, _ in GHOST_METRICS].index("ghost2_last")
+    for j, (n, f, v) in enumerate(cols):
+        ph = new.get("phantom_v2_original_n{}_ep71".format(n))
+        floor = None if ph is None else ph.get("ghost2_last")
+        c = openpyxl.utils.get_column_letter(2 + j)
+        put(gs, rp, 2 + j, None if floor is None else
+            '=IF({c}{r}="","",{c}{r}-{fl})'.format(c=c, r=sf_row, fl=floor),
+            "0.000")
+    rp += 1
     put(gs, rp, 1, "Phantom reference: area (m²)", center=False, bold=True)
     for j, (n, f, v) in enumerate(cols):
         put(gs, rp, 2 + j, phantom[("known", n)]["area"], "0.00", blue=True)
@@ -434,6 +722,11 @@ def ghost_sheet(wb, phantom, new):
     notes(gs, r1 + len(GHOST_METRICS) + 1, [
         "Baseline = dyn_render_known_n1 / n3 (2026-11-26, main branch "
         "behaviour). Blank = metric not logged for that run.",
+        "Seen-free ghost comes from the Dec 9 reruns of the same "
+        "configuration (v2_*), as the earlier runs did not log it.",
+        "Box-caused ghost: the seen-free metric still counts ordinary map "
+        "noise on the boxes' paths; the phantom baseline (boxes never seen, "
+        "phantom_v2_original) gives that floor, subtracted here.",
         "λ decay also clears real walls: a low ghost area there does not mean "
         "a better map; check collisions and coverage.",
         "Blue = values from train.log / dyn_contact_runs.txt; black = "

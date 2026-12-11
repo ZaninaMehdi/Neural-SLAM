@@ -14,6 +14,8 @@
 # Example: sbatch apptainer/ghost_decay.sh final 3
 # Output:  $HOME/scratch/ans_runs/dump/<config>_ep<episodes>[_<split>]/
 # Can also run inside an salloc session: bash apptainer/ghost_decay.sh final 3
+# Phantom boxes (drawn into the map, not rendered): add
+#   --export=ALL,DYN_VIEW=-matrixManipulation   to sbatch (default: -withRendering)
 set -eo pipefail
 CFG=${1:?config name, see list below}; EPS=${2:-3}; SPLIT=${3:-val_mt}
 shift $(( $# < 3 ? $# : 3 ))
@@ -54,5 +56,5 @@ apptainer/ans.sh python main.py --split $SPLIT --eval 1 --auto_gpu_config 0 -n $
     --load_slam pretrained_models/model_best.slam \
     --print_images 0 --log_interval 100 \
     --dump_location $HOME/scratch/ans_runs --exp_name $EXP \
-    --dyn_mode known --dyn_block 1 -withRendering --num_dyn_obj 1 \
+    --dyn_mode known --dyn_block 1 ${DYN_VIEW:--withRendering} --num_dyn_obj 1 \
     $F "$@"
