@@ -36,4 +36,4 @@ Batch template: `apptainer/smoke.sbatch`.
 - `utils/optimization.py`: `inspect.getargspec` → `getfullargspec`.
 
 ## Ghost-decay experiments
-Branch `ghost-decay`: how to run every configuration (original, lambda decay, log-odds, oracle, collision and rotation fixes, final) on many episodes: see `docs/GHOST_DECAY_EXPERIMENTS.md`. Scripts: `apptainer/ghost_decay.sh`, `apptainer/ghost_decay_all.sh`.
+Branch `ghost-decay`: how to run every configuration (original, lambda decay, log-odds, oracle, collision and rotation fixes, final) on many episodes: see `docs/GHOST_DECAY_EXPERIMENTS.md`. Scripts: `apptainer/ghost_decay.sh`, `apptainer/ghost_decay_all.sh`. Fine-tuning the Neural SLAM module with rendered boxes (`apptainer/finetune_slam.sh`) and the full-run results table: sections 9 and 10 of the same page.
