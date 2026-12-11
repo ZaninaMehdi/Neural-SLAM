@@ -6,6 +6,46 @@ Reproducible environment for [devendrachaplot/Neural-SLAM](https://github.com/de
 > The Dockerfile and `run.sh` below are **untested drafts**. Expect to fix a step or two,
 > most likely the habitat-sim compile.
 
+## What this fork adds (moving obstacles)
+
+This fork evaluates ANS with **moving boxes** and adds fixes for them. Every
+new behaviour is behind a flag; with the default flags the code behaves like
+the original. The Docker steps below are for a laptop; on the Alliance
+cluster (Nibi) use the Apptainer setup in `apptainer/README.md`.
+
+**What changed**
+
+| Change | Flags | Where |
+|---|---|---|
+| Moving boxes: phantom (drawn into the map only) or rendered (red box in RGB/depth), optionally blocking the agent | `--dyn_mode known/random`, `-matrixManipulation`, `-withRendering`, `--num_dyn_obj`, `--dyn_block` | `env/habitat/utils/dynamic_objects.py`, `env/habitat/utils/dyn_render.py`, hooks in `env/habitat/exploration_env.py` and `main.py` |
+| Map update fixes: λ decay, log-odds update (fix A) | `--map_decay`, `--map_update logodds --lo_clamp 2 --lo_free_w 0.3` | `model.py` |
+| Collision memory (fix B), keep heading on contact (fix C) | `--dyn_col_ttl 30`, `--dyn_block_rot 1` | `env/habitat/exploration_env.py` |
+| Metrics: contacts, box detection (cell recall), ghost area (seen-free) | always on with `--dyn_mode` | `main.py` (`dyn_step_metrics`) |
+| Fine-tuning the Neural SLAM module with rendered boxes | `apptainer/finetune_slam.sh` | `main.py` (standard SLAM training) |
+
+All flags are listed in `arguments.py`. `final` = fixes A + B + C.
+
+**Where to find things**
+
+| Folder / file | Content |
+|---|---|
+| `docs/DYNAMIC_OBJECTS.md` | Moving-box design (phantom vs rendered), flags, first experiment plan |
+| `docs/GHOST_DECAY_EXPERIMENTS.md` | How to run every configuration, the corrected ghost metric (§8), fine-tuning (§9), **full results tables** (§10) |
+| `apptainer/` | Cluster scripts: `ans.sh` (run in the container), `ghost_decay.sh` (one evaluation run), `ghost_decay_all.sh`, `finetune_slam.sh`; setup in `apptainer/README.md` |
+| `results/dyn_objects/dyn_objects_results.xlsx` | Results workbook: collisions, exploration, perception, ghost, per scene, by scene size, coverage curves |
+| `results/dyn_objects/<run>/` | Per-run files (994 episodes): `train.log`, `dyn_collisions.txt`, `dyn_perception.txt`, `dyn_contact_runs.txt`, `explored_area.txt`, `explored_ratio.txt`, `slurm.out` |
+| `results/dyn_objects/update_workbook.py` | Copies finished runs from `~/scratch/ans_runs` and rebuilds the workbook |
+| `results/dyn_objects/RL_Rapport_4.2_results.docx`, `fig4_coverage_ft.png` | Report results section and coverage-curve figure |
+| `scripts/` | Summary and plotting helpers (`summary_all.py`, `contact_runs.py`, `map_quality.py`, `make_split.py`) |
+| `*-<jobid>.out` (repo root) | Slurm logs of the evaluation runs |
+
+Run-folder prefixes in `results/dyn_objects/`: `dyn_*` first experiments
+(phantom / rendered / both); `<config>_ep71`, `<config>_n3_ep71` rendered fix
+runs (1 / 3 boxes); `v2_*` reruns with the corrected ghost metric;
+`phantom_*`, `phantom_v2_*` phantom-box runs; `ft2_*` fine-tuned module
+(final checkpoint, 2.94 M frames); `ft_*` earlier checkpoint (superseded);
+`no_objects_ep71` reproduction without boxes.
+
 ## 0. Prerequisites
 
 **Windows (WSL2)**
