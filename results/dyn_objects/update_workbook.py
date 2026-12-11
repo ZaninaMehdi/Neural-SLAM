@@ -114,7 +114,7 @@ def collect():
     runs += [(ghost_exp(c, n), os.path.join(
         REPO, "ghost-{}-n{}-{}.out".format(c, n, job)))
         for (c, n), job in GHOST_JOBS.items()]
-    for cfg, _ in [("original", "")] + GHOST_FIX[1:]:
+    for cfg, _ in [("original", "")] + GHOST_FIX:
         for n in (1, 3):
             for pre, tag in [("phantom", "ph"), ("ft", "ft"), ("v2", "v2"),
                              ("phantom_v2", "phv2"), ("ft2", "ft2")]:
@@ -234,7 +234,7 @@ def rows_by_condition(phantom, new):
     # Dec 9 reruns: phantom with the new metrics, and fine-tuned SLAM
     for pre in ("phantom", "ft", "v2", "phantom_v2", "ft2"):
         for n in (1, 3):
-            for cfg, fix in [("original", "no fix")] + GHOST_FIX[1:]:
+            for cfg, fix in [("original", "no fix")] + GHOST_FIX:
                 exp = "{}_{}_n{}_ep71".format(pre, cfg, n)
                 if exp in new:
                     yield pre + "+" + fix, cfg, "known", n, new[exp]
